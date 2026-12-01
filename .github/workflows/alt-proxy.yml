@@ -1,9 +1,12 @@
-name: Alt proxy (serveo + WS)
+name: Alt proxy (ngrok + WS)
 
 # Separate, parallel server to the SMTP/bore one. Exposes a WebSocket
-# tunnel exit (altserver/altserver.py) through serveo over HTTPS - a host
-# the NetFree filter currently allows - and publishes the live URL to the
-# alt-live branch. Touches no file the original workflow uses.
+# tunnel exit (altserver/altserver.py) through ngrok over HTTPS - the one
+# tunnel domain the NetFree filter currently lets WebSockets through
+# (*.ngrok-free.app). Publishes the live URL to the alt-live branch.
+# Touches no file the original workflow uses.
+#
+# Needs a repo secret NGROK_AUTHTOKEN (a free ngrok account's authtoken).
 
 on:
   workflow_dispatch:
@@ -12,7 +15,9 @@ on:
 
 concurrency:
   group: alt-proxy-server
-  cancel-in-progress: false
+  # ngrok free allows only ONE agent session, so a new run must replace
+  # the old one rather than overlap it.
+  cancel-in-progress: true
 
 permissions:
   contents: write
@@ -31,32 +36,28 @@ jobs:
           sleep 2
           ss -ltn | grep -q ':8080' && echo "server up" || { cat alt.log; exit 1; }
 
-      - name: Open public tunnel (serveo, fallback localtunnel)
+      - name: Install ngrok
+        env:
+          NGROK_AUTHTOKEN: ${{ secrets.NGROK_AUTHTOKEN }}
         run: |
-          # Extract a real tunnel URL; serveo's console/banner link is excluded.
-          get_url() {
-            { grep -oE 'https://[a-z0-9-]+\.loca\.lt' tun.log
-              grep -oE 'https://[a-z0-9-]+\.serveo\.net' tun.log | grep -v '://console\.'; } | head -1
-          }
-          # localtunnel first (deterministic "your url is: https://x.loca.lt")
-          npm install -g localtunnel >/dev/null 2>&1
-          nohup lt --port 8080 > tun.log 2>&1 &
-          for i in $(seq 1 30); do URL=$(get_url); [ -n "$URL" ] && break; sleep 1; done
-          if [ -z "$URL" ]; then
-            echo "[*] localtunnel gave no URL - trying serveo"; cat tun.log || true
-            pkill -f 'lt --port' 2>/dev/null || true
-            nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
-                      -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
-                      -R 80:localhost:8080 serveo.net > tun.log 2>&1 &
-            for i in $(seq 1 25); do URL=$(get_url); [ -n "$URL" ] && break; sleep 1; done
-          fi
-          [ -z "$URL" ] && { echo "no tunnel url"; cat tun.log; exit 1; }
+          [ -z "$NGROK_AUTHTOKEN" ] && { echo "::error::NGROK_AUTHTOKEN secret is not set"; exit 1; }
+          curl -sSL https://bin.equinox.io/c/bNyj1mQVY4c/ngrok-v3-stable-linux-amd64.tgz -o ngrok.tgz
+          tar xzf ngrok.tgz && chmod +x ngrok && ./ngrok --version
+          ./ngrok config add-authtoken "$NGROK_AUTHTOKEN"
+
+      - name: Open ngrok tunnel
+        run: |
+          nohup ./ngrok http 8080 --log=stdout --log-format=logfmt > ngrok.log 2>&1 &
+          for i in $(seq 1 40); do
+            URL=$(curl -s http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-z0-9-]+\.ngrok-free\.app' | head -1)
+            [ -n "$URL" ] && break; sleep 1
+          done
+          [ -z "$URL" ] && { echo "no ngrok url"; cat ngrok.log; exit 1; }
           echo "URL=$URL"; echo "$URL" > /tmp/url.txt
 
-      - name: Publish URL + keep alive + self-restart
+      - name: Publish URL + keep alive
         env:
           ALT_PROXY_AUTH: ${{ secrets.ALT_PROXY_AUTH }}
-          DISPATCH_PAT: ${{ secrets.DISPATCH_PAT }}
         run: |
           git config user.name  proxy-bot
           git config user.email proxy-bot@users.noreply.github.com
@@ -74,40 +75,17 @@ jobs:
             echo "published $1"
           }
 
-          dispatch_next() {
-            [ -z "$DISPATCH_PAT" ] && { echo "[warn] no DISPATCH_PAT - relying on schedule"; return; }
-            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
-              -H "Authorization: Bearer $DISPATCH_PAT" \
-              -H "Accept: application/vnd.github+json" \
-              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/alt-proxy.yml/dispatches" \
-              -d '{"ref":"main"}')
-            echo "[self-restart] dispatched successor -> HTTP $code"
-          }
-
-          get_url() {
-            { grep -oE 'https://[a-z0-9-]+\.loca\.lt' tun.log
-              grep -oE 'https://[a-z0-9-]+\.serveo\.net' tun.log | grep -v '://console\.'; } | tail -1
-          }
+          get_url() { curl -s http://127.0.0.1:4040/api/tunnels 2>/dev/null | grep -oE 'https://[a-z0-9-]+\.ngrok-free\.app' | head -1; }
           LAST=$(cat /tmp/url.txt)
           publish "$LAST"
 
-          armed=0
-          for i in $(seq 1 348); do
-            # keep the server alive
+          # ~5h50m; a fresh scheduled run (cancel-in-progress) takes over after.
+          for i in $(seq 1 350); do
             ss -ltn | grep -q ':8080' || nohup python3 altserver/altserver.py 8080 >> alt.log 2>&1 &
-            # keep a tunnel alive; if both are down, bring localtunnel back
-            if ! pgrep -f 'lt --port 8080' >/dev/null && ! pgrep -f 'ssh .*serveo.net' >/dev/null; then
-              echo "[*] tunnel down - restarting (localtunnel)"
-              npm install -g localtunnel >/dev/null 2>&1 || true
-              nohup lt --port 8080 >> tun.log 2>&1 &
-              sleep 5
-            fi
+            pgrep -f 'ngrok http 8080' >/dev/null || { echo "[*] ngrok down - restarting"; nohup ./ngrok http 8080 --log=stdout --log-format=logfmt >> ngrok.log 2>&1 &; sleep 5; }
             CUR=$(get_url)
-            if [ -n "$CUR" ] && [ "$CUR" != "$LAST" ]; then
-              echo "tunnel URL changed: $LAST -> $CUR"; publish "$CUR"; LAST="$CUR"
-            fi
-            [ "$i" -eq 330 ] && [ "$armed" -eq 0 ] && { dispatch_next; armed=1; }
+            [ -n "$CUR" ] && [ "$CUR" != "$LAST" ] && { echo "url changed: $LAST -> $CUR"; publish "$CUR"; LAST="$CUR"; }
             sleep 60
           done
           echo "==== alt.log tail ===="; tail -40 alt.log
-          echo "==== tun.log tail ===="; tail -40 tun.log
+          echo "==== ngrok.log tail ===="; tail -40 ngrok.log
