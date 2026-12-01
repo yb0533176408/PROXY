@@ -1,0 +1,106 @@
+name: Alt proxy (serveo + WS)
+
+# Separate, parallel server to the SMTP/bore one. Exposes a WebSocket
+# tunnel exit (altserver/altserver.py) through serveo over HTTPS - a host
+# the NetFree filter currently allows - and publishes the live URL to the
+# alt-live branch. Touches no file the original workflow uses.
+
+on:
+  workflow_dispatch:
+  schedule:
+    - cron: "23 */5 * * *"
+
+concurrency:
+  group: alt-proxy-server
+  cancel-in-progress: false
+
+permissions:
+  contents: write
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Start WS tunnel server on :8080
+        env:
+          ALT_PROXY_AUTH: ${{ secrets.ALT_PROXY_AUTH }}
+        run: |
+          nohup python3 altserver/altserver.py 8080 > alt.log 2>&1 &
+          sleep 2
+          ss -ltn | grep -q ':8080' && echo "server up" || { cat alt.log; exit 1; }
+
+      - name: Open public tunnel (serveo, fallback localtunnel)
+        run: |
+          get_url() { grep -oE 'https://[a-z0-9-]+\.(serveo\.net|loca\.lt)' tun.log | head -1; }
+          # try serveo first
+          nohup ssh -o StrictHostKeyChecking=no -o UserKnownHostsFile=/dev/null \
+                    -o ServerAliveInterval=30 -o ExitOnForwardFailure=yes \
+                    -R 80:localhost:8080 serveo.net > tun.log 2>&1 &
+          for i in $(seq 1 25); do URL=$(get_url); [ -n "$URL" ] && break; sleep 1; done
+          if [ -z "$URL" ]; then
+            echo "[*] serveo gave no URL - falling back to localtunnel"; cat tun.log || true
+            pkill -f 'ssh .*serveo.net' 2>/dev/null || true
+            npm install -g localtunnel >/dev/null 2>&1
+            nohup lt --port 8080 > tun.log 2>&1 &
+            for i in $(seq 1 25); do URL=$(get_url); [ -n "$URL" ] && break; sleep 1; done
+          fi
+          [ -z "$URL" ] && { echo "no tunnel url"; cat tun.log; exit 1; }
+          echo "URL=$URL"; echo "$URL" > /tmp/url.txt
+
+      - name: Publish URL + keep alive + self-restart
+        env:
+          ALT_PROXY_AUTH: ${{ secrets.ALT_PROXY_AUTH }}
+          DISPATCH_PAT: ${{ secrets.DISPATCH_PAT }}
+        run: |
+          git config user.name  proxy-bot
+          git config user.email proxy-bot@users.noreply.github.com
+
+          publish() {
+            git checkout -f main
+            git branch -D alt-live 2>/dev/null || true
+            git checkout --orphan alt-live
+            git reset >/dev/null 2>&1 || true
+            printf '{"url":"%s","updated":"%s"}\n' "$1" "$(date -u +%FT%TZ)" > endpoint.json
+            git add -f endpoint.json
+            git commit -m "alt endpoint $1" >/dev/null
+            git push -f origin alt-live
+            git checkout -f main
+            echo "published $1"
+          }
+
+          dispatch_next() {
+            [ -z "$DISPATCH_PAT" ] && { echo "[warn] no DISPATCH_PAT - relying on schedule"; return; }
+            code=$(curl -s -o /dev/null -w '%{http_code}' -X POST \
+              -H "Authorization: Bearer $DISPATCH_PAT" \
+              -H "Accept: application/vnd.github+json" \
+              "https://api.github.com/repos/$GITHUB_REPOSITORY/actions/workflows/alt-proxy.yml/dispatches" \
+              -d '{"ref":"main"}')
+            echo "[self-restart] dispatched successor -> HTTP $code"
+          }
+
+          get_url() { grep -oE 'https://[a-z0-9-]+\.(serveo\.net|loca\.lt)' tun.log | tail -1; }
+          LAST=$(cat /tmp/url.txt)
+          publish "$LAST"
+
+          armed=0
+          for i in $(seq 1 348); do
+            # keep the server alive
+            ss -ltn | grep -q ':8080' || nohup python3 altserver/altserver.py 8080 >> alt.log 2>&1 &
+            # keep a tunnel alive; if serveo died, bring up localtunnel
+            if ! pgrep -f 'ssh .*serveo.net' >/dev/null && ! pgrep -f 'lt --port 8080' >/dev/null; then
+              echo "[*] tunnel down - restarting (localtunnel)"
+              npm install -g localtunnel >/dev/null 2>&1 || true
+              nohup lt --port 8080 >> tun.log 2>&1 &
+              sleep 5
+            fi
+            CUR=$(get_url)
+            if [ -n "$CUR" ] && [ "$CUR" != "$LAST" ]; then
+              echo "tunnel URL changed: $LAST -> $CUR"; publish "$CUR"; LAST="$CUR"
+            fi
+            [ "$i" -eq 330 ] && [ "$armed" -eq 0 ] && { dispatch_next; armed=1; }
+            sleep 60
+          done
+          echo "==== alt.log tail ===="; tail -40 alt.log
+          echo "==== tun.log tail ===="; tail -40 tun.log
